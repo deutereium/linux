@@ -44,6 +44,7 @@ jobs:
           ./scripts/config --set-str LOCALVERSION "${KERNEL_LOCALVERSION}"
           ./scripts/config --disable LOCALVERSION_AUTO
           make olddefconfig
+          make syncconfig
           echo "CONFIG_LOCALVERSION lines:"
           grep -E '^CONFIG_LOCALVERSION' .config
           REL="$(make -s kernelrelease)"
