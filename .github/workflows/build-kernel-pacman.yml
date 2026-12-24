@@ -23,14 +23,17 @@ jobs:
     env:
       PKGBASE: linux-deutereum
       KERNEL_LOCALVERSION: "-deutereum"
+      KBUILD_BUILD_USER: deu
+      KBUILD_BUILD_HOST: artix
+      PACKAGER: "deu <deu@artix>"
     steps:
       - name: Prepare Arch environment
         run: |
           pacman -Syu --noconfirm --needed \
             git bc bison flex gettext kmod libelf openssl pahole perl python \
             rsync tar zstd fakeroot sudo
-          useradd -m builder
-          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          useradd -m deu
+          echo 'deu ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deu
           git config --system --add safe.directory '*'
 
       - name: Checkout kernel source
@@ -57,8 +60,8 @@ jobs:
 
       - name: Build pacman packages
         run: |
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-          su builder -c "export LOCALVERSION=''; PACMAN_PKGBASE=${PKGBASE} PACMAN_EXTRAPACKAGES=headers make -j\$(nproc) pacman-pkg"
+          chown -R deu:deu "$GITHUB_WORKSPACE"
+          su deu -c "export LOCALVERSION='' KBUILD_BUILD_USER='${KBUILD_BUILD_USER}' KBUILD_BUILD_HOST='${KBUILD_BUILD_HOST}' PACKAGER='${PACKAGER}'; PACMAN_PKGBASE='${PKGBASE}' PACMAN_EXTRAPACKAGES=headers make -j\$(nproc) pacman-pkg"
           mkdir -p dist
           find . -maxdepth 1 -name '*.pkg.tar.zst' -exec cp -v {} dist/ \;
           ls -lh dist/
