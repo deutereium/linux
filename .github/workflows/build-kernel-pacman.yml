@@ -1,0 +1,71 @@
+name: Build Linux kernel (pacman package)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-kernel-pacman.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-pacman-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: linux-deutereum x86_64 (pacman)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    container:
+      image: archlinux:base-devel
+    env:
+      PKGBASE: linux-deutereum
+      KERNEL_LOCALVERSION: "-deutereum"
+    steps:
+      - name: Prepare Arch environment
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git bc bison flex gettext kmod libelf openssl pahole perl python \
+            rsync tar zstd fakeroot sudo
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          git config --system --add safe.directory '*'
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Configure (x86_64 defconfig + custom uname)
+        run: |
+          make defconfig
+          ./scripts/config --set-str LOCALVERSION "${KERNEL_LOCALVERSION}"
+          ./scripts/config --disable LOCALVERSION_AUTO
+          make olddefconfig
+          echo "CONFIG_LOCALVERSION lines:"
+          grep -E '^CONFIG_LOCALVERSION' .config
+          REL="$(make -s kernelrelease)"
+          echo "kernelrelease: $REL"
+          case "$REL" in
+            *"${KERNEL_LOCALVERSION}") ;;
+            *) echo "error: kernelrelease '$REL' does not end with '${KERNEL_LOCALVERSION}'" >&2; exit 1 ;;
+          esac
+
+      - name: Build pacman packages
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          su builder -c "PACMAN_PKGBASE=${PKGBASE} PACMAN_EXTRAPACKAGES=headers make -j\$(nproc) pacman-pkg"
+          mkdir -p dist
+          find . -maxdepth 2 -name '*.pkg.tar.zst' -exec cp -v {} dist/ \;
+          ls -lh dist/
+          sha256sum dist/*.pkg.tar.zst | tee dist/SHA256SUMS
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKGBASE }}-pacman-x86_64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
