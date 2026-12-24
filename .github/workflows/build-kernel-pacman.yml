@@ -60,7 +60,7 @@ jobs:
           chown -R builder:builder "$GITHUB_WORKSPACE"
           su builder -c "export LOCALVERSION=''; PACMAN_PKGBASE=${PKGBASE} PACMAN_EXTRAPACKAGES=headers make -j\$(nproc) pacman-pkg"
           mkdir -p dist
-          find . -maxdepth 2 -name '*.pkg.tar.zst' -exec cp -v {} dist/ \;
+          find . -maxdepth 1 -name '*.pkg.tar.zst' -exec cp -v {} dist/ \;
           ls -lh dist/
           sha256sum dist/*.pkg.tar.zst | tee dist/SHA256SUMS
 
