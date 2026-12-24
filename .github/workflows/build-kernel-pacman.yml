@@ -30,8 +30,9 @@ jobs:
       - name: Prepare Arch environment
         run: |
           pacman -Syu --noconfirm --needed \
-            git bc bison flex gettext kmod libelf openssl pahole perl python \
-            rsync tar zstd fakeroot sudo
+            git bc bison cpio flex gettext kmod libelf openssl pahole perl python \
+            rsync tar xxhash xz zlib zstd fakeroot sudo \
+            rust rust-bindgen rust-src clang
           useradd -m deu
           echo 'deu ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deu
           git config --system --add safe.directory '*'
@@ -41,9 +42,11 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Configure (x86_64 defconfig + custom uname)
+      - name: Configure (Arch Linux config + custom uname)
         run: |
-          make defconfig
+          echo "Using Arch Linux x86_64 kernel config (pinned in .github/archlinux-config.x86_64)"
+          echo "Source: https://gitlab.archlinux.org/archlinux/packaging/packages/linux/-/raw/main/config.x86_64"
+          cp .github/archlinux-config.x86_64 .config
           ./scripts/config --set-str LOCALVERSION "${KERNEL_LOCALVERSION}"
           ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --enable BLK_DEV_NVME
@@ -57,6 +60,7 @@ jobs:
           echo "CONFIG_LOCALVERSION lines:"
           grep -E '^CONFIG_LOCALVERSION' .config
           grep -E '^CONFIG_(BLK_DEV_NVME|BTRFS_FS|NVME_CORE)=' .config
+          echo "enabled(y)=$(grep -c '=y$' .config) modules(m)=$(grep -c '=m$' .config)"
           REL="$(make -s kernelrelease)"
           echo "kernelrelease: $REL"
           case "$REL" in
@@ -66,6 +70,7 @@ jobs:
 
       - name: Build pacman packages
         run: |
+          df -h /
           chown -R deu:deu "$GITHUB_WORKSPACE"
           su deu -c "export LOCALVERSION='' KBUILD_BUILD_USER='${KBUILD_BUILD_USER}' KBUILD_BUILD_HOST='${KBUILD_BUILD_HOST}' PACKAGER='${PACKAGER}'; PACMAN_PKGBASE='${PKGBASE}' PACMAN_EXTRAPACKAGES=headers make -j\$(nproc) pacman-pkg"
           mkdir -p dist
