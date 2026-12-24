@@ -46,11 +46,17 @@ jobs:
           make defconfig
           ./scripts/config --set-str LOCALVERSION "${KERNEL_LOCALVERSION}"
           ./scripts/config --disable LOCALVERSION_AUTO
+          ./scripts/config --enable BLK_DEV_NVME
+          ./scripts/config --enable BTRFS_FS
           make olddefconfig
           export LOCALVERSION=""
           make prepare
+          for sym in BLK_DEV_NVME BTRFS_FS; do
+            grep -q "^CONFIG_${sym}=y$" .config || { echo "error: CONFIG_${sym}=y not set" >&2; exit 1; }
+          done
           echo "CONFIG_LOCALVERSION lines:"
           grep -E '^CONFIG_LOCALVERSION' .config
+          grep -E '^CONFIG_(BLK_DEV_NVME|BTRFS_FS|NVME_CORE)=' .config
           REL="$(make -s kernelrelease)"
           echo "kernelrelease: $REL"
           case "$REL" in
