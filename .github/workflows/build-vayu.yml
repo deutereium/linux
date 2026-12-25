@@ -53,6 +53,9 @@ jobs:
           make ARCH=arm64 LLVM=1 olddefconfig
 
           for sym in \
+            DRM_MSM \
+            DRM_DISPLAY_HELPER \
+            DRM_DISPLAY_DSC_HELPER \
             DRM_PANEL_HUAXING_NT36672 \
             DRM_PANEL_TIANMA_NT36672 \
             TOUCHSCREEN_NT36672_SPI \
