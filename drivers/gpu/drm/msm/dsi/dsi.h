@@ -78,6 +78,8 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 int msm_dsi_host_power_off(struct mipi_dsi_host *host);
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode);
+void msm_dsi_host_fixup_mode(struct mipi_dsi_host *host,
+			     struct drm_display_mode *adjusted_mode);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode);
 unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host);
@@ -123,6 +125,9 @@ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_ho
 void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host);
 struct drm_dsc_config *msm_dsi_host_get_dsc_config(struct mipi_dsi_host *host);
 bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host);
+bool msm_dsi_host_can_set_refresh(struct mipi_dsi_host *host);
+int msm_dsi_host_set_refresh(struct mipi_dsi_host *host,
+			     const struct drm_display_mode *mode);
 
 /* dsi phy */
 struct msm_dsi_phy;

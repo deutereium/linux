@@ -231,6 +231,9 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 			if (ret == -ENODEV)
 				continue;
 
+			if (ret == -EAGAIN)
+				return 0;
+
 			pr_err("failed to announce new service\n");
 			return ret;
 		}
@@ -413,7 +416,7 @@ static int ctrl_cmd_del_client(struct sockaddr_qrtr *from,
 
 	/* Don't accept spoofed messages */
 	if (from->sq_node != node_id)
-		return -EINVAL;
+		return 0;
 
 	/* Local DEL_CLIENT messages comes from the port being closed */
 	if (from->sq_node == qrtr_ns.local_node && from->sq_port != port)

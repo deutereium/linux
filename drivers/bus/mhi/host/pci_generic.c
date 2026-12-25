@@ -12,6 +12,7 @@
 #include <linux/device.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/timer.h>
@@ -39,6 +40,7 @@
  * @fw: firmware path (if any)
  * @edl: emergency download mode firmware path (if any)
  * @edl_trigger: capable of triggering EDL mode in the device (if supported)
+ * @sahara_fw: Sahara firmware image table (if any)
  * @bar_num: PCI base address register to use for MHI MMIO register space
  * @dma_data_width: DMA transfer word size (32 or 64 bits)
  * @vf_dma_data_width: DMA transfer word size for VF's (optional)
@@ -55,6 +57,7 @@ struct mhi_pci_dev_info {
 	const char *fw;
 	const char *edl;
 	bool edl_trigger;
+	const struct mhi_sahara_fw_table *sahara_fw;
 	unsigned int bar_num;
 	unsigned int dma_data_width;
 	unsigned int vf_dma_data_width;
@@ -287,11 +290,49 @@ static const struct mhi_controller_config mhi_qcom_qdu100_config = {
 	.event_cfg = mhi_qcom_qdu100_events,
 };
 
+static const char * const qdu100_image_table[] = {
+	[5] = "qcom/qdu100/uefi.elf",
+	[8] = "qcom/qdu100/qdsp6sw.mbn",
+	[16] = "qcom/qdu100/efs1.bin",
+	[17] = "qcom/qdu100/efs2.bin",
+	[20] = "qcom/qdu100/efs3.bin",
+	[23] = "qcom/qdu100/aop.mbn",
+	[25] = "qcom/qdu100/tz.mbn",
+	[29] = "qcom/qdu100/zeros_1sector.bin",
+	[33] = "qcom/qdu100/hypvm.mbn",
+	[34] = "qcom/qdu100/mdmddr.mbn",
+	[36] = "qcom/qdu100/multi_image_qti.mbn",
+	[37] = "qcom/qdu100/multi_image.mbn",
+	[38] = "qcom/qdu100/xbl_config.elf",
+	[39] = "qcom/qdu100/abl_userdebug.elf",
+	[40] = "qcom/qdu100/zeros_1sector.bin",
+	[41] = "qcom/qdu100/devcfg.mbn",
+	[42] = "qcom/qdu100/zeros_1sector.bin",
+	[45] = "qcom/qdu100/tools_l.elf",
+	[46] = "qcom/qdu100/Quantum.elf",
+	[47] = "qcom/qdu100/quest.elf",
+	[48] = "qcom/qdu100/xbl_ramdump.elf",
+	[49] = "qcom/qdu100/shrm.elf",
+	[50] = "qcom/qdu100/cpucp.elf",
+	[51] = "qcom/qdu100/aop_devcfg.mbn",
+	[52] = "qcom/qdu100/fw_csm_gsi_3.0.elf",
+	[53] = "qcom/qdu100/qdsp6sw_dtbs.elf",
+	[54] = "qcom/qdu100/qupv3fw.elf",
+};
+
+static const struct mhi_sahara_fw_table qdu100_sahara_fw = {
+	.image_table = qdu100_image_table,
+	.table_size = ARRAY_SIZE(qdu100_image_table),
+	.fw_folder = "qdu100",
+	.non_streaming = false,
+};
+
 static const struct mhi_pci_dev_info mhi_qcom_qdu100_info = {
 	.name = "qcom-qdu100",
 	.fw = "qcom/qdu100/xbl_s.melf",
 	.edl_trigger = true,
 	.config = &mhi_qcom_qdu100_config,
+	.sahara_fw = &qdu100_sahara_fw,
 	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
 	.dma_data_width = 32,
 	.vf_dma_data_width = 40,
@@ -415,6 +456,91 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx55_info = {
 	.dma_data_width = 32,
 	.mru_default = 32768,
 	.sideband_wake = false,
+};
+
+static const struct mhi_channel_config mhi_qcom_sdx55m_fusion_channels[] = {
+	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 64, 3),
+	MHI_CHANNEL_CONFIG_UL(10, "EFS", 64, 1),
+	{
+		.num = 11,
+		.name = "EFS",
+		.num_elements = 64,
+		.event_ring = 1,
+		.dir = DMA_FROM_DEVICE,
+		.ee_mask = BIT(MHI_EE_AMSS),
+		.pollcfg = 0,
+		.doorbell = MHI_DB_BRST_DISABLE,
+		.lpm_notify = false,
+		.offload_channel = false,
+		.doorbell_mode_switch = false,
+		.wake_capable = true,
+	},
+	MHI_CHANNEL_CONFIG_UL(14, "QMI", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(15, "QMI", 64, 2),
+	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 64, 2),
+	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 64, 2),
+	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 512, 4),
+	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 1024, 5),
+};
+
+static struct mhi_event_config mhi_qcom_sdx55m_fusion_events[] = {
+	MHI_EVENT_CONFIG_CTRL(0, 64),
+	MHI_EVENT_CONFIG_SW_DATA(1, 256),
+	MHI_EVENT_CONFIG_SW_DATA(2, 256),
+	MHI_EVENT_CONFIG_SW_DATA(3, 256),
+	MHI_EVENT_CONFIG_HW_DATA(4, 1024, 100),
+	MHI_EVENT_CONFIG_HW_DATA(5, 2048, 101),
+};
+
+static const struct mhi_controller_config mhi_qcom_sdx55m_fusion_config = {
+	.max_channels = 128,
+	.timeout_ms = 8000,
+	.num_channels = ARRAY_SIZE(mhi_qcom_sdx55m_fusion_channels),
+	.ch_cfg = mhi_qcom_sdx55m_fusion_channels,
+	.num_events = ARRAY_SIZE(mhi_qcom_sdx55m_fusion_events),
+	.event_cfg = mhi_qcom_sdx55m_fusion_events,
+};
+
+static const char * const sdx55m_image_table[] = {
+	[6] = "qcom/sdx55m/apps.mbn",
+	[8] = "qcom/sdx55m/qdsp6sw.mbn",
+	[16] = "qcom/sdx55m/efs1.bin",
+	[17] = "qcom/sdx55m/efs2.bin",
+	[20] = "qcom/sdx55m/efs3.bin",
+	[21] = "qcom/sdx55m/sbl1.mbn",
+	[23] = "qcom/sdx55m/aop.mbn",
+	[25] = "qcom/sdx55m/tz.mbn",
+	[29] = "qcom/sdx55m/acdb.mbn",
+	[33] = "qcom/sdx55m/hyp.mbn",
+	[34] = "qcom/sdx55m/mdmddr.mbn",
+	[36] = "qcom/sdx55m/multi_image_qti.mbn",
+	[37] = "qcom/sdx55m/multi_image.mbn",
+	[38] = "qcom/sdx55m/xbl_config.elf",
+	[40] = "qcom/sdx55m/apdp.mbn",
+	[41] = "qcom/sdx55m/devcfg.mbn",
+	[42] = "qcom/sdx55m/sec.elf",
+};
+
+static const struct mhi_sahara_fw_table sdx55m_sahara_fw = {
+	.image_table = sdx55m_image_table,
+	.table_size = ARRAY_SIZE(sdx55m_image_table),
+	.fw_folder = "sdx55m",
+	.non_streaming = true,
+};
+
+static const struct mhi_pci_dev_info mhi_qcom_sdx55m_fusion_info = {
+	.name = "qcom-sdx55m-fusion",
+	.fw = "qcom/sdx55m/sbl1.mbn",
+	.config = &mhi_qcom_sdx55m_fusion_config,
+	.sahara_fw = &sdx55m_sahara_fw,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 32,
+	.mru_default = 32768,
+	.sideband_wake = false,
+	.no_m3 = true,
 };
 
 static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
@@ -1389,6 +1515,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	unsigned int dma_data_width;
 	int err;
 
+	if (of_device_is_compatible(pdev->dev.of_node, "pci17cb,0306"))
+		info = &mhi_qcom_sdx55m_fusion_info;
+
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
 
 	/* mhi_pdev.mhi_cntrl must be zero-initialized */
@@ -1418,6 +1547,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->fw_image = info->fw;
 	mhi_cntrl->edl_image = info->edl;
 	mhi_cntrl->no_m3 = info->no_m3;
+	mhi_cntrl->sahara_fw = info->sahara_fw;
 
 	mhi_cntrl->read_reg = mhi_pci_read_reg;
 	mhi_cntrl->write_reg = mhi_pci_write_reg;
@@ -1668,6 +1798,11 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 		return -EBUSY;
 	}
 
+	if (mhi_pdev->no_m3) {
+		pci_save_state(pdev);
+		return 0;
+	}
+
 pci_suspend:
 	pci_disable_device(pdev);
 	pci_wake_from_d3(pdev, true);
@@ -1685,6 +1820,10 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
+	if (mhi_pdev->no_m3 && test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+	    mhi_cntrl->ee == MHI_EE_AMSS)
+		goto mhi_resume;
+
 	err = pci_enable_device(pdev);
 	if (err)
 		goto err_recovery;
@@ -1696,6 +1835,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		return 0; /* Nothing to do at MHI level */
 
+mhi_resume:
 	/* Exit M3, transition to M0 state */
 	err = mhi_pm_resume(mhi_cntrl);
 	if (err) {

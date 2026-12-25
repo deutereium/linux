@@ -22,6 +22,7 @@
 
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_of.h>
+#include <drm/drm_panel.h>
 
 #include "dsi.h"
 #include "dsi.xml.h"
@@ -166,7 +167,10 @@ struct msm_dsi_host {
 
 	struct drm_display_mode *mode;
 	struct drm_dsc_config *dsc;
+	struct device_node *panel_node;
 	unsigned int dsc_slice_per_pkt;
+	u16 native_hdisplay;
+	u16 native_vdisplay;
 
 	/* connected device info */
 	unsigned int channel;
@@ -806,6 +810,36 @@ static bool msm_dsi_host_version_geq(struct msm_dsi_host *msm_host,
 	return msm_host->cfg_hnd->major > major ||
 	       (msm_host->cfg_hnd->major == major &&
 	       msm_host->cfg_hnd->minor >= minor);
+}
+
+static struct drm_panel *dsi_host_refresh_panel(struct msm_dsi_host *msm_host)
+{
+	struct drm_panel *panel;
+
+	if (!msm_host->panel_node || (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		return NULL;
+
+	panel = of_drm_find_panel(msm_host->panel_node);
+	if (IS_ERR(panel) || !panel->funcs || !panel->funcs->set_refresh)
+		return NULL;
+
+	return panel;
+}
+
+bool msm_dsi_host_can_set_refresh(struct mipi_dsi_host *host)
+{
+	return dsi_host_refresh_panel(to_msm_dsi_host(host)) != NULL;
+}
+
+int msm_dsi_host_set_refresh(struct mipi_dsi_host *host,
+			     const struct drm_display_mode *mode)
+{
+	struct drm_panel *panel = dsi_host_refresh_panel(to_msm_dsi_host(host));
+
+	if (!panel)
+		return -EOPNOTSUPP;
+
+	return panel->funcs->set_refresh(panel, mode);
 }
 
 bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host)
@@ -1724,12 +1758,15 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
 	msm_host->mode_flags = dsi->mode_flags;
+	msm_host->panel_node = dsi->dev.of_node;
 	if (dsi->dsc) {
 		msm_host->dsc = dsi->dsc;
 		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
 			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
 		else
 			msm_host->dsc_slice_per_pkt = 1;
+		msm_host->native_hdisplay = dsi->dsc->pic_width;
+		msm_host->native_vdisplay = dsi->dsc->pic_height;
 	}
 
 	if (msm_host->format == MIPI_DSI_FMT_RGB101010) {
@@ -1766,6 +1803,7 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	msm_host->panel_node = NULL;
 	dsi_dev_detach(msm_host->pdev);
 
 	DBG("id=%d", msm_host->id);
@@ -2181,7 +2219,6 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */
@@ -2601,6 +2638,35 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	return 0;
 }
 
+static bool dsi_mode_is_scaled(struct msm_dsi_host *msm_host,
+			       const struct drm_display_mode *mode)
+{
+	if (!msm_host->native_hdisplay || !msm_host->native_vdisplay)
+		return false;
+
+	if (mode->hdisplay == msm_host->native_hdisplay &&
+	    mode->vdisplay == msm_host->native_vdisplay)
+		return false;
+
+	return mode->hdisplay < msm_host->native_hdisplay &&
+	       mode->vdisplay < msm_host->native_vdisplay &&
+	       mode->hsync_start >= msm_host->native_hdisplay &&
+	       mode->vsync_start >= msm_host->native_vdisplay;
+}
+
+void msm_dsi_host_fixup_mode(struct mipi_dsi_host *host,
+			     struct drm_display_mode *adjusted_mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (!dsi_mode_is_scaled(msm_host, adjusted_mode))
+		return;
+
+	adjusted_mode->hdisplay = msm_host->native_hdisplay;
+	adjusted_mode->vdisplay = msm_host->native_vdisplay;
+	drm_mode_set_crtcinfo(adjusted_mode, 0);
+}
+
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode)
 {
@@ -2611,6 +2677,11 @@ enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 
 	if (!msm_host->dsc)
 		return MODE_OK;
+
+	if (dsi_mode_is_scaled(msm_host, mode)) {
+		pic_width = msm_host->native_hdisplay;
+		pic_height = msm_host->native_vdisplay;
+	}
 
 	if (pic_width % dsc->slice_width) {
 		pr_err("DSI: pic_width %d has to be multiple of slice %d\n",

@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
 #include <linux/pm_opp.h>
 
 #define CCI_HW_VERSION				0x0
@@ -137,6 +138,7 @@ struct cci {
 	struct clk_bulk_data *clocks;
 	int nclocks;
 	struct clk *cci_clk;
+	struct regulator *vbus;
 	struct cci_master master[NUM_MASTERS];
 };
 
@@ -529,14 +531,18 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 		goto err;
 
 	for (i = 0; i < num; i++) {
-		if (msgs[i].flags & I2C_M_RD)
-			ret = cci_i2c_read(cci, cci_master->master,
-					   msgs[i].addr, msgs[i].buf,
-					   msgs[i].len);
-		else
-			ret = cci_i2c_write(cci, cci_master->master,
-					    msgs[i].addr, msgs[i].buf,
-					    msgs[i].len);
+		int retry = 1;
+
+		do {
+			if (msgs[i].flags & I2C_M_RD)
+				ret = cci_i2c_read(cci, cci_master->master,
+						   msgs[i].addr, msgs[i].buf,
+						   msgs[i].len);
+			else
+				ret = cci_i2c_write(cci, cci_master->master,
+						    msgs[i].addr, msgs[i].buf,
+						    msgs[i].len);
+		} while (ret == -ETIMEDOUT && retry--);
 
 		if (ret < 0)
 			break;
@@ -639,6 +645,10 @@ static int __maybe_unused cci_suspend_runtime(struct device *dev)
 	struct cci *cci = dev_get_drvdata(dev);
 
 	cci_disable_clocks(cci);
+
+	if (cci->vbus)
+		regulator_disable(cci->vbus);
+
 	return 0;
 }
 
@@ -647,9 +657,21 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
 	struct cci *cci = dev_get_drvdata(dev);
 	int ret;
 
+	if (cci->vbus) {
+		ret = regulator_enable(cci->vbus);
+		if (ret)
+			return ret;
+	}
+
 	ret = cci_enable_clocks(cci);
-	if (ret)
+	if (ret) {
+		if (cci->vbus)
+			regulator_disable(cci->vbus);
 		return ret;
+	}
+
+	if (cci->vbus)
+		return cci_reset(cci);
 
 	return cci_init(cci);
 }
@@ -757,9 +779,23 @@ static int cci_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	cci->vbus = devm_regulator_get_optional(dev, "vbus");
+	if (IS_ERR(cci->vbus)) {
+		ret = PTR_ERR(cci->vbus);
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "failed to get vbus supply\n");
+		cci->vbus = NULL;
+	}
+
+	if (cci->vbus) {
+		ret = regulator_enable(cci->vbus);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to enable vbus supply\n");
+	}
+
 	ret = cci_enable_clocks(cci);
 	if (ret < 0)
-		return ret;
+		goto disable_vbus;
 
 	/* Interrupt */
 
@@ -807,6 +843,9 @@ error_i2c:
 	}
 disable_clocks:
 	cci_disable_clocks(cci);
+disable_vbus:
+	if (cci->vbus)
+		regulator_disable(cci->vbus);
 
 	return ret;
 }

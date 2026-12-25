@@ -4,16 +4,17 @@
 
 #include <linux/devcoredump.h>
 #include <linux/device-id/mhi.h>
+#include <linux/device.h>
+#include <linux/device/devres.h>
 #include <linux/firmware.h>
 #include <linux/limits.h>
 #include <linux/mhi.h>
 #include <linux/minmax.h>
+#include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
-
-#include "sahara.h"
 
 #define SAHARA_HELLO_CMD		0x1  /* Min protocol version 1.0 */
 #define SAHARA_HELLO_RESP_CMD		0x2  /* Min protocol version 1.0 */
@@ -37,10 +38,11 @@
 #define SAHARA_WRITE_DATA_CMD		0x14 /* Min protocol version 3.0 */
 
 #define SAHARA_PACKET_MAX_SIZE		0xffffU /* MHI_MAX_MTU */
-#define SAHARA_TRANSFER_MAX_SIZE	0x80000
+#define SAHARA_TRANSFER_MAX_SIZE	0x100000
 #define SAHARA_READ_MAX_SIZE		0xfff0U /* Avoid unaligned requests */
+#define SAHARA_READ_DATA_CHUNK		0x8000U
 #define SAHARA_NUM_TX_BUF		DIV_ROUND_UP(SAHARA_TRANSFER_MAX_SIZE,\
-							SAHARA_PACKET_MAX_SIZE)
+							SAHARA_READ_DATA_CHUNK)
 #define SAHARA_IMAGE_ID_NONE		U32_MAX
 
 #define SAHARA_VERSION			2
@@ -57,8 +59,19 @@
 #define SAHARA_END_OF_IMAGE_LENGTH	0x10
 #define SAHARA_DONE_LENGTH		0x8
 #define SAHARA_RESET_LENGTH		0x8
+#define SAHARA_MEM_DEBUG_LENGTH		0x10
+#define SAHARA_MEM_READ_LENGTH		0x10
 #define SAHARA_MEM_DEBUG64_LENGTH	0x18
 #define SAHARA_MEM_READ64_LENGTH	0x18
+#define SAHARA_COMMAND_READY_LENGTH	0x8
+#define SAHARA_COMMAND_EXEC_RESP_LENGTH	0x10
+#define SAHARA_COMMAND_EXECUTE_LENGTH	0xc
+#define SAHARA_COMMAND_EXEC_DATA_LENGTH	0xc
+#define SAHARA_SWITCH_MODE_LENGTH	0xc
+#define SAHARA_EXEC_CMD_GET_COMMAND_ID_LIST	0x8
+#define SAHARA_EXEC_CMD_GET_TRAINING_DATA	0x9
+#define SAHARA_DDR_TRAINING_IMG_ID	34
+#define SAHARA_NUM_CMD_BUF		SAHARA_NUM_TX_BUF
 
 struct sahara_packet {
 	__le32 cmd;
@@ -87,6 +100,14 @@ struct sahara_packet {
 			__le32 status;
 		} end_of_image;
 		struct {
+			__le32 table_address;
+			__le32 table_length;
+		} memory_debug;
+		struct {
+			__le32 memory_address;
+			__le32 memory_length;
+		} memory_read;
+		struct {
 			__le64 table_address;
 			__le64 table_length;
 		} memory_debug64;
@@ -94,7 +115,28 @@ struct sahara_packet {
 			__le64 memory_address;
 			__le64 memory_length;
 		} memory_read64;
+		struct {
+			__le32 client_command;
+		} command_execute;
+		struct {
+			__le32 client_command;
+			__le32 response_length;
+		} command_execute_resp;
+		struct {
+			__le32 client_command;
+		} command_exec_data;
+		struct {
+			__le32 mode;
+		} mode_switch;
 	};
+};
+
+struct sahara_debug_table_entry32 {
+	__le32	type;
+	__le32	address;
+	__le32	length;
+	char	description[SAHARA_TABLE_ENTRY_STR_LEN];
+	char	filename[SAHARA_TABLE_ENTRY_STR_LEN];
 };
 
 struct sahara_debug_table_entry64 {
@@ -160,6 +202,7 @@ struct sahara_context {
 	struct work_struct		fw_work;
 	struct work_struct		dump_work;
 	struct work_struct		read_data_work;
+	struct work_struct		cmd_work;
 	struct mhi_device		*mhi_dev;
 	const char * const		*image_table;
 	u32				table_size;
@@ -177,50 +220,29 @@ struct sahara_context {
 	u64				dump_images_left;
 	u32				read_data_offset;
 	u32				read_data_length;
+	struct sahara_packet		*read_data_group_end;
 	bool				is_mem_dump_mode;
+	bool				is_mem_debug32;
 	bool				non_streaming;
+	const char			*fw_folder;
+	bool				is_cmd_mode;
+	bool				receiving_training_data;
+	size_t				training_size;
+	size_t				training_rcvd;
+	u32				training_nbuf;
+	char				*cmd_buff[SAHARA_NUM_CMD_BUF];
 };
 
-static const char * const aic100_image_table[] = {
-	[1]  = "qcom/aic100/fw1.bin",
-	[2]  = "qcom/aic100/fw2.bin",
-	[4]  = "qcom/aic100/fw4.bin",
-	[5]  = "qcom/aic100/fw5.bin",
-	[6]  = "qcom/aic100/fw6.bin",
-	[8]  = "qcom/aic100/fw8.bin",
-	[9]  = "qcom/aic100/fw9.bin",
-	[10] = "qcom/aic100/fw10.bin",
-};
-
-static const char * const aic200_image_table[] = {
-	[5]  = "qcom/aic200/uefi.elf",
-	[12] = "qcom/aic200/aic200-nsp.bin",
-	[23] = "qcom/aic200/aop.mbn",
-	[32] = "qcom/aic200/tz.mbn",
-	[33] = "qcom/aic200/hypvm.mbn",
-	[38] = "qcom/aic200/xbl_config.elf",
-	[39] = "qcom/aic200/aic200_abl.elf",
-	[40] = "qcom/aic200/apdp.mbn",
-	[41] = "qcom/aic200/devcfg.mbn",
-	[42] = "qcom/aic200/sec.elf",
-	[43] = "qcom/aic200/aic200-hlos.elf",
-	[49] = "qcom/aic200/shrm.elf",
-	[50] = "qcom/aic200/cpucp.elf",
-	[51] = "qcom/aic200/aop_devcfg.mbn",
-	[54] = "qcom/aic200/qupv3fw.elf",
-	[57] = "qcom/aic200/cpucp_dtbs.elf",
-	[62] = "qcom/aic200/uefi_dtbs.elf",
-	[63] = "qcom/aic200/xbl_ac_config.mbn",
-	[64] = "qcom/aic200/tz_ac_config.mbn",
-	[65] = "qcom/aic200/hyp_ac_config.mbn",
-	[66] = "qcom/aic200/pdp.elf",
-	[67] = "qcom/aic200/pdp_cdb.elf",
-	[68] = "qcom/aic200/sdi.mbn",
-	[69] = "qcom/aic200/dcd.mbn",
-	[73] = "qcom/aic200/gearvm.mbn",
-	[74] = "qcom/aic200/sti.bin",
-	[76] = "qcom/aic200/tz_qti_config.mbn",
-	[78] = "qcom/aic200/pvs.bin",
+/*
+ * Controller-scoped training data store (per MHI controller device).
+ * Stored as devres resource on mhi_dev->mhi_cntrl->mhi_dev->dev.
+ */
+struct sahara_cntrl_training_data {
+	struct mutex lock;	/* Protects data, size, copied and receiving */
+	void *data;
+	size_t size;
+	size_t copied;
+	bool receiving;
 };
 
 static bool is_streaming(struct sahara_context *context)
@@ -228,8 +250,111 @@ static bool is_streaming(struct sahara_context *context)
 	return !context->non_streaming;
 }
 
+static void sahara_cntrl_training_release(struct device *dev, void *res)
+{
+	struct sahara_cntrl_training_data *ct = res;
+
+	mutex_lock(&ct->lock);
+	kfree(ct->data);
+	ct->data = NULL;
+	ct->size = 0;
+	ct->copied = 0;
+	ct->receiving = false;
+	mutex_unlock(&ct->lock);
+}
+
+static int sahara_cntrl_training_match(struct device *dev, void *res, void *match_data)
+{
+	/* Exactly one instance per controller */
+	return 1;
+}
+
+static struct sahara_cntrl_training_data *sahara_cntrl_training_get(struct device *dev)
+{
+	struct sahara_cntrl_training_data *ct;
+
+	ct = devres_find(dev, sahara_cntrl_training_release,
+			 sahara_cntrl_training_match, NULL);
+	if (ct)
+		return ct;
+
+	ct = devres_alloc(sahara_cntrl_training_release, sizeof(*ct), GFP_KERNEL);
+	if (!ct)
+		return NULL;
+
+	mutex_init(&ct->lock);
+	ct->data = NULL;
+	ct->size = 0;
+	ct->copied = 0;
+	ct->receiving = false;
+
+	devres_add(dev, ct);
+	return ct;
+}
+
+static ssize_t ddr_training_data_read(struct file *filp, struct kobject *kobj,
+				      const struct bin_attribute *attr, char *buf,
+				      loff_t offset, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct sahara_cntrl_training_data *ct;
+	size_t available;
+
+	ct = sahara_cntrl_training_get(dev);
+	if (!ct)
+		return -ENODEV;
+
+	mutex_lock(&ct->lock);
+
+	/* No data yet or offset past end */
+	if (!ct->data || offset >= ct->size) {
+		mutex_unlock(&ct->lock);
+		return 0;
+	}
+
+	available = ct->size - offset;
+	count = min(count, available);
+	memcpy(buf, (u8 *)ct->data + offset, count);
+
+	mutex_unlock(&ct->lock);
+
+	return count;
+}
+static BIN_ATTR_RO(ddr_training_data, 0);
+
+static void sahara_sysfs_devres_release(struct device *dev, void *res)
+{
+	device_remove_bin_file(dev, &bin_attr_ddr_training_data);
+}
+
+static void sahara_sysfs_create(struct mhi_device *mhi_dev)
+{
+	struct device *dev = &mhi_dev->mhi_cntrl->mhi_dev->dev;
+	void *cookie;
+	int ret;
+
+	if (devres_find(dev, sahara_sysfs_devres_release, NULL, NULL))
+		return;
+
+	ret = device_create_bin_file(dev, &bin_attr_ddr_training_data);
+	if (ret) {
+		dev_warn(&mhi_dev->dev,
+			 "Failed to create DDR training sysfs node (%d)\n", ret);
+		return;
+	}
+
+	cookie = devres_alloc(sahara_sysfs_devres_release, 1, GFP_KERNEL);
+	if (!cookie) {
+		device_remove_bin_file(dev, &bin_attr_ddr_training_data);
+		return;
+	}
+
+	devres_add(dev, cookie);
+}
+
 static int sahara_find_image(struct sahara_context *context, u32 image_id)
 {
+	char *fw_path;
 	int ret;
 
 	if (image_id == context->active_image_id)
@@ -242,8 +367,49 @@ static int sahara_find_image(struct sahara_context *context, u32 image_id)
 	}
 
 	if (image_id >= context->table_size || !context->image_table[image_id]) {
-		dev_err(&context->mhi_dev->dev, "request for unknown image: %d\n", image_id);
-		return -EINVAL;
+		if (!context->fw_folder) {
+			dev_err(&context->mhi_dev->dev,
+				"Request for unknown image: %u (no fw folder)\n", image_id);
+			return -EINVAL;
+		}
+
+		fw_path = kasprintf(GFP_KERNEL, "qcom/%s/%u",
+				    context->fw_folder, image_id);
+		if (!fw_path)
+			return -ENOMEM;
+
+		ret = firmware_request_nowarn(&context->firmware,
+					      fw_path,
+					      &context->mhi_dev->dev);
+		kfree(fw_path);
+		if (ret) {
+			dev_err(&context->mhi_dev->dev,
+				"request for unknown image: %d\n", image_id);
+			return -EINVAL;
+		}
+		context->active_image_id = image_id;
+		return 0;
+	}
+
+	/* DDR training special case: Try per-serial number file first */
+	if (image_id == SAHARA_DDR_TRAINING_IMG_ID && context->fw_folder) {
+		u32 serial_num = context->mhi_dev->mhi_cntrl->serial_number;
+
+		fw_path = kasprintf(GFP_KERNEL,
+				    "qcom/%s/mdmddr_0x%x.mbn",
+				    context->fw_folder, serial_num);
+		if (!fw_path)
+			return -ENOMEM;
+
+		ret = firmware_request_nowarn(&context->firmware,
+					      fw_path,
+					      &context->mhi_dev->dev);
+		kfree(fw_path);
+
+		if (!ret) {
+			context->active_image_id = image_id;
+			return 0;
+		}
 	}
 
 	/*
@@ -255,7 +421,8 @@ static int sahara_find_image(struct sahara_context *context, u32 image_id)
 				      context->image_table[image_id],
 				      &context->mhi_dev->dev);
 	if (ret) {
-		dev_dbg(&context->mhi_dev->dev, "request for image id %d / file %s failed %d\n",
+		dev_dbg(&context->mhi_dev->dev,
+			"request for image id %d / file %s failed %d\n",
 			image_id, context->image_table[image_id], ret);
 		return ret;
 	}
@@ -279,6 +446,11 @@ static void sahara_send_reset(struct sahara_context *context)
 	context->is_mem_dump_mode = false;
 	context->read_data_offset = 0;
 	context->read_data_length = 0;
+	context->is_cmd_mode = false;
+	context->receiving_training_data = false;
+	context->training_size = 0;
+	context->training_rcvd = 0;
+	context->training_nbuf = 0;
 
 	context->tx[0]->cmd = cpu_to_le32(SAHARA_RESET_CMD);
 	context->tx[0]->length = cpu_to_le32(SAHARA_RESET_LENGTH);
@@ -314,7 +486,8 @@ static void sahara_hello(struct sahara_context *context)
 
 	if (le32_to_cpu(context->rx->hello.mode) != SAHARA_MODE_IMAGE_TX_PENDING &&
 	    le32_to_cpu(context->rx->hello.mode) != SAHARA_MODE_IMAGE_TX_COMPLETE &&
-	    le32_to_cpu(context->rx->hello.mode) != SAHARA_MODE_MEMORY_DEBUG) {
+	    le32_to_cpu(context->rx->hello.mode) != SAHARA_MODE_MEMORY_DEBUG &&
+	    le32_to_cpu(context->rx->hello.mode) != SAHARA_MODE_COMMAND) {
 		dev_err(&context->mhi_dev->dev, "Unsupported hello packet - mode %d\n",
 			le32_to_cpu(context->rx->hello.mode));
 		return;
@@ -333,13 +506,157 @@ static void sahara_hello(struct sahara_context *context)
 		dev_err(&context->mhi_dev->dev, "Unable to send hello response %d\n", ret);
 }
 
-static int read_data_helper(struct sahara_context *context, int buf_index)
+static void sahara_switch_mode_to_img_tx(struct sahara_context *context)
 {
-	enum mhi_flags mhi_flag;
-	u32 pkt_data_len;
 	int ret;
 
-	pkt_data_len = min(context->read_data_length, SAHARA_PACKET_MAX_SIZE);
+	context->tx[0]->cmd = cpu_to_le32(SAHARA_SWITCH_MODE_CMD);
+	context->tx[0]->length = cpu_to_le32(SAHARA_SWITCH_MODE_LENGTH);
+	context->tx[0]->mode_switch.mode = cpu_to_le32(SAHARA_MODE_IMAGE_TX_PENDING);
+
+	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
+			    SAHARA_SWITCH_MODE_LENGTH, MHI_EOT);
+
+	if (ret)
+		dev_err(&context->mhi_dev->dev, "Unable to send mode switch %d\n", ret);
+}
+
+static void sahara_command_execute(struct sahara_context *context, u32 client_command)
+{
+	int ret;
+
+	context->tx[0]->cmd = cpu_to_le32(SAHARA_EXECUTE_CMD);
+	context->tx[0]->length = cpu_to_le32(SAHARA_COMMAND_EXECUTE_LENGTH);
+	context->tx[0]->command_execute.client_command = cpu_to_le32(client_command);
+
+	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
+			    SAHARA_COMMAND_EXECUTE_LENGTH, MHI_EOT);
+	if (ret)
+		dev_err(&context->mhi_dev->dev, "Unable to send command execute %d\n", ret);
+}
+
+static void sahara_command_execute_data(struct sahara_context *context, u32 client_command)
+{
+	int ret;
+
+	context->tx[0]->cmd = cpu_to_le32(SAHARA_EXECUTE_DATA_CMD);
+	context->tx[0]->length = cpu_to_le32(SAHARA_COMMAND_EXEC_DATA_LENGTH);
+	context->tx[0]->command_exec_data.client_command = cpu_to_le32(client_command);
+
+	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
+			    SAHARA_COMMAND_EXEC_DATA_LENGTH, MHI_EOT);
+	if (ret)
+		dev_err(&context->mhi_dev->dev, "Unable to send execute data %d\n", ret);
+}
+
+static void sahara_command_ready(struct sahara_context *context)
+{
+	if (le32_to_cpu(context->rx->length) != SAHARA_COMMAND_READY_LENGTH) {
+		dev_err(&context->mhi_dev->dev,
+			"Malformed command ready packet - length %u\n",
+			le32_to_cpu(context->rx->length));
+		return;
+	}
+
+	context->is_cmd_mode = true;
+	context->receiving_training_data = false;
+
+	sahara_command_execute(context, SAHARA_EXEC_CMD_GET_COMMAND_ID_LIST);
+}
+
+static void sahara_command_execute_resp(struct sahara_context *context)
+{
+	struct device *dev = &context->mhi_dev->mhi_cntrl->mhi_dev->dev;
+	struct sahara_cntrl_training_data *ct;
+	u32 client_cmd, resp_len;
+	int ret;
+	u64 remaining;
+	u32 i;
+
+	if (le32_to_cpu(context->rx->length) != SAHARA_COMMAND_EXEC_RESP_LENGTH ||
+	    le32_to_cpu(context->rx->command_execute_resp.response_length) < 0) {
+		dev_err(&context->mhi_dev->dev,
+			"Malformed command execute resp packet - length %d\n",
+			le32_to_cpu(context->rx->length));
+		return;
+	}
+
+	client_cmd = le32_to_cpu(context->rx->command_execute_resp.client_command);
+	resp_len = le32_to_cpu(context->rx->command_execute_resp.response_length);
+
+	sahara_command_execute_data(context, client_cmd);
+
+	if (client_cmd == SAHARA_EXEC_CMD_GET_COMMAND_ID_LIST) {
+		sahara_command_execute(context, SAHARA_EXEC_CMD_GET_TRAINING_DATA);
+		return;
+	}
+
+	if (client_cmd != SAHARA_EXEC_CMD_GET_TRAINING_DATA)
+		return;
+
+	ct = sahara_cntrl_training_get(dev);
+	if (!ct) {
+		context->is_cmd_mode = false;
+		sahara_switch_mode_to_img_tx(context);
+		return;
+	}
+
+	mutex_lock(&ct->lock);
+	kfree(ct->data);
+	ct->data = kzalloc(resp_len, GFP_KERNEL);
+	ct->size = resp_len;
+	ct->copied = 0;
+	ct->receiving = true;
+	mutex_unlock(&ct->lock);
+
+	if (!ct->data) {
+		context->is_cmd_mode = false;
+		sahara_switch_mode_to_img_tx(context);
+		return;
+	}
+
+	context->training_size = resp_len;
+	context->training_rcvd = 0;
+	context->receiving_training_data = true;
+
+	remaining = resp_len;
+	for (i = 0; i < SAHARA_NUM_CMD_BUF && remaining; i++) {
+		size_t pkt = min_t(size_t, remaining, SAHARA_PACKET_MAX_SIZE);
+
+		ret = mhi_queue_buf(context->mhi_dev, DMA_FROM_DEVICE,
+				    context->cmd_buff[i], pkt,
+				    (remaining <= pkt) ? MHI_EOT : MHI_CHAIN);
+		if (ret)
+			break;
+
+		remaining -= pkt;
+	}
+
+	context->training_nbuf = i;
+}
+
+static void sahara_command_processing(struct work_struct *work)
+{
+	struct sahara_context *context = container_of(work, struct sahara_context, cmd_work);
+	int ret;
+
+	if (le32_to_cpu(context->rx->cmd) == SAHARA_EXECUTE_RESP_CMD)
+		sahara_command_execute_resp(context);
+
+	if (!context->receiving_training_data) {
+		ret = mhi_queue_buf(context->mhi_dev, DMA_FROM_DEVICE,
+				    context->rx, SAHARA_PACKET_MAX_SIZE, MHI_EOT);
+
+		if (ret)
+			dev_err(&context->mhi_dev->dev,
+				"Unable to requeue rx buf %d\n", ret);
+	}
+}
+
+static int read_data_helper(struct sahara_context *context, int buf_index,
+			    u32 pkt_data_len, bool eot)
+{
+	int ret;
 
 	memcpy(context->tx[buf_index],
 	       &context->firmware->data[context->read_data_offset],
@@ -348,13 +665,9 @@ static int read_data_helper(struct sahara_context *context, int buf_index)
 	context->read_data_offset += pkt_data_len;
 	context->read_data_length -= pkt_data_len;
 
-	if (is_streaming(context) || !context->read_data_length)
-		mhi_flag = MHI_EOT;
-	else
-		mhi_flag = MHI_CHAIN;
-
 	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE,
-			    context->tx[buf_index], pkt_data_len, mhi_flag);
+			    context->tx[buf_index], pkt_data_len,
+			    eot ? MHI_EOT : MHI_CHAIN);
 	if (ret) {
 		dev_err(&context->mhi_dev->dev, "Unable to send read_data response %d\n", ret);
 		return ret;
@@ -363,11 +676,35 @@ static int read_data_helper(struct sahara_context *context, int buf_index)
 	return 0;
 }
 
+static void sahara_send_read_data_group(struct sahara_context *context)
+{
+	u32 group_len = min(context->read_data_length, SAHARA_TRANSFER_MAX_SIZE);
+	u32 pkt_data_len;
+	int i;
+
+	for (i = 0; i < SAHARA_NUM_TX_BUF && group_len; ++i) {
+		pkt_data_len = min(group_len, SAHARA_READ_DATA_CHUNK);
+		group_len -= pkt_data_len;
+		context->read_data_group_end = context->tx[i];
+		if (read_data_helper(context, i, pkt_data_len, !group_len))
+			break;
+	}
+}
+
+static void sahara_send_read_data(struct sahara_context *context)
+{
+	if (is_streaming(context))
+		read_data_helper(context, 0,
+				 min(context->read_data_length, SAHARA_PACKET_MAX_SIZE),
+				 true);
+	else
+		sahara_send_read_data_group(context);
+}
+
 static void sahara_read_data(struct sahara_context *context)
 {
 	u32 image_id, data_offset, data_len;
 	int ret;
-	int i;
 
 	dev_dbg(&context->mhi_dev->dev,
 		"READ_DATA cmd received. length:%d image:%d offset:%d data_length:%d\n",
@@ -401,13 +738,6 @@ static void sahara_read_data(struct sahara_context *context)
 	 * and is not needed here on error.
 	 */
 
-	if (context->non_streaming && data_len > SAHARA_TRANSFER_MAX_SIZE) {
-		dev_err(&context->mhi_dev->dev, "Malformed read_data packet - data len %d exceeds max xfer size %d\n",
-			data_len, SAHARA_TRANSFER_MAX_SIZE);
-		sahara_send_reset(context);
-		return;
-	}
-
 	if (data_offset >= context->firmware->size) {
 		dev_err(&context->mhi_dev->dev, "Malformed read_data packet - data offset %d exceeds file size %zu\n",
 			data_offset, context->firmware->size);
@@ -430,11 +760,7 @@ static void sahara_read_data(struct sahara_context *context)
 		return;
 	}
 
-	for (i = 0; i < SAHARA_NUM_TX_BUF && context->read_data_length; ++i) {
-		ret = read_data_helper(context, i);
-		if (ret)
-			break;
-	}
+	sahara_send_read_data_group(context);
 }
 
 static void sahara_end_of_image(struct sahara_context *context)
@@ -474,31 +800,65 @@ static void sahara_end_of_image(struct sahara_context *context)
 		dev_dbg(&context->mhi_dev->dev, "Unable to send done response %d\n", ret);
 }
 
-static void sahara_memory_debug64(struct sahara_context *context)
+static int sahara_send_memory_read(struct sahara_context *context, u64 address, u64 length)
 {
+	u32 packet_length;
+
+	if (context->is_mem_debug32) {
+		packet_length = SAHARA_MEM_READ_LENGTH;
+		context->tx[0]->cmd = cpu_to_le32(SAHARA_MEM_READ_CMD);
+		context->tx[0]->memory_read.memory_address = cpu_to_le32(address);
+		context->tx[0]->memory_read.memory_length = cpu_to_le32(length);
+	} else {
+		packet_length = SAHARA_MEM_READ64_LENGTH;
+		context->tx[0]->cmd = cpu_to_le32(SAHARA_MEM_READ64_CMD);
+		context->tx[0]->memory_read64.memory_address = cpu_to_le64(address);
+		context->tx[0]->memory_read64.memory_length = cpu_to_le64(length);
+	}
+	context->tx[0]->length = cpu_to_le32(packet_length);
+
+	return mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
+			     packet_length, MHI_EOT);
+}
+
+static void sahara_memory_debug(struct sahara_context *context, bool is64)
+{
+	size_t entry_size;
+	u32 packet_length;
 	int ret;
 
-	dev_dbg(&context->mhi_dev->dev,
-		"MEMORY DEBUG64 cmd received. length:%d table_address:%#llx table_length:%#llx\n",
-		le32_to_cpu(context->rx->length),
-		le64_to_cpu(context->rx->memory_debug64.table_address),
-		le64_to_cpu(context->rx->memory_debug64.table_length));
+	if (is64) {
+		packet_length = SAHARA_MEM_DEBUG64_LENGTH;
+		entry_size = sizeof(struct sahara_debug_table_entry64);
+		context->dump_table_address =
+			le64_to_cpu(context->rx->memory_debug64.table_address);
+		context->dump_table_length =
+			le64_to_cpu(context->rx->memory_debug64.table_length);
+	} else {
+		packet_length = SAHARA_MEM_DEBUG_LENGTH;
+		entry_size = sizeof(struct sahara_debug_table_entry32);
+		context->dump_table_address = le32_to_cpu(context->rx->memory_debug.table_address);
+		context->dump_table_length = le32_to_cpu(context->rx->memory_debug.table_length);
+	}
 
-	if (le32_to_cpu(context->rx->length) != SAHARA_MEM_DEBUG64_LENGTH) {
-		dev_err(&context->mhi_dev->dev, "Malformed memory debug64 packet - length %d\n",
+	dev_dbg(&context->mhi_dev->dev,
+		"MEMORY DEBUG%s cmd received. length:%d table_address:%#llx table_length:%#llx\n",
+		is64 ? "64" : "", le32_to_cpu(context->rx->length),
+		context->dump_table_address, context->dump_table_length);
+
+	if (le32_to_cpu(context->rx->length) != packet_length) {
+		dev_err(&context->mhi_dev->dev, "Malformed memory debug packet - length %d\n",
 			le32_to_cpu(context->rx->length));
 		return;
 	}
 
-	context->dump_table_address = le64_to_cpu(context->rx->memory_debug64.table_address);
-	context->dump_table_length = le64_to_cpu(context->rx->memory_debug64.table_length);
-
-	if (context->dump_table_length % sizeof(struct sahara_debug_table_entry64) != 0 ||
-	    !context->dump_table_length) {
-		dev_err(&context->mhi_dev->dev, "Malformed memory debug64 packet - table length %lld\n",
+	if (context->dump_table_length % entry_size != 0 || !context->dump_table_length) {
+		dev_err(&context->mhi_dev->dev, "Malformed memory debug packet - table length %lld\n",
 			context->dump_table_length);
 		return;
 	}
+
+	context->is_mem_debug32 = !is64;
 
 	/*
 	 * From this point, the protocol flips. We make memory_read requests to
@@ -522,15 +882,10 @@ static void sahara_memory_debug64(struct sahara_context *context)
 		return;
 	}
 
-	context->tx[0]->cmd = cpu_to_le32(SAHARA_MEM_READ64_CMD);
-	context->tx[0]->length = cpu_to_le32(SAHARA_MEM_READ64_LENGTH);
-	context->tx[0]->memory_read64.memory_address = cpu_to_le64(context->dump_table_address);
-	context->tx[0]->memory_read64.memory_length = cpu_to_le64(context->dump_table_length);
-
 	context->rx_size_requested = context->dump_table_length;
 
-	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
-			    SAHARA_MEM_READ64_LENGTH, MHI_EOT);
+	ret = sahara_send_memory_read(context, context->dump_table_address,
+				      context->dump_table_length);
 	if (ret)
 		dev_err(&context->mhi_dev->dev, "Unable to send read for dump table %d\n", ret);
 }
@@ -556,8 +911,14 @@ static void sahara_processing(struct work_struct *work)
 	case SAHARA_RESET_RESP_CMD:
 		/* Intentional do nothing as we don't need to exit an app */
 		break;
+	case SAHARA_MEM_DEBUG_CMD:
+		sahara_memory_debug(context, false);
+		break;
 	case SAHARA_MEM_DEBUG64_CMD:
-		sahara_memory_debug64(context);
+		sahara_memory_debug(context, true);
+		break;
+	case SAHARA_CMD_READY_CMD:
+		sahara_command_ready(context);
 		break;
 	default:
 		dev_err(&context->mhi_dev->dev, "Unknown command %d\n",
@@ -571,30 +932,53 @@ static void sahara_processing(struct work_struct *work)
 		dev_err(&context->mhi_dev->dev, "Unable to requeue rx buf %d\n", ret);
 }
 
+static void sahara_get_table_entry(struct sahara_context *context, u64 index,
+				   struct sahara_dump_table_entry *entry)
+{
+	struct sahara_debug_table_entry32 *entry32;
+	struct sahara_debug_table_entry64 *entry64;
+
+	if (context->is_mem_debug32) {
+		entry32 = (struct sahara_debug_table_entry32 *)context->rx + index;
+		entry->type = le32_to_cpu(entry32->type);
+		entry->address = le32_to_cpu(entry32->address);
+		entry->length = le32_to_cpu(entry32->length);
+		strscpy(entry->description, entry32->description, SAHARA_TABLE_ENTRY_STR_LEN);
+		strscpy(entry->filename, entry32->filename, SAHARA_TABLE_ENTRY_STR_LEN);
+	} else {
+		entry64 = (struct sahara_debug_table_entry64 *)context->rx + index;
+		entry->type = le64_to_cpu(entry64->type);
+		entry->address = le64_to_cpu(entry64->address);
+		entry->length = le64_to_cpu(entry64->length);
+		strscpy(entry->description, entry64->description, SAHARA_TABLE_ENTRY_STR_LEN);
+		strscpy(entry->filename, entry64->filename, SAHARA_TABLE_ENTRY_STR_LEN);
+	}
+}
+
 static void sahara_parse_dump_table(struct sahara_context *context)
 {
 	struct sahara_dump_table_entry *image_out_table;
-	struct sahara_debug_table_entry64 *dev_table;
 	struct sahara_memory_dump_meta_v1 *dump_meta;
+	struct sahara_dump_table_entry entry;
+	size_t entry_size;
 	u64 table_nents;
 	u64 dump_length;
 	u64 mul_bytes;
 	int ret;
 	u64 i;
 
-	table_nents = context->dump_table_length / sizeof(*dev_table);
+	if (context->is_mem_debug32)
+		entry_size = sizeof(struct sahara_debug_table_entry32);
+	else
+		entry_size = sizeof(struct sahara_debug_table_entry64);
+	table_nents = context->dump_table_length / entry_size;
 	context->dump_images_left = table_nents;
 	dump_length = 0;
 
-	dev_table = (struct sahara_debug_table_entry64 *)(context->rx);
 	for (i = 0; i < table_nents; ++i) {
-		/* Do not trust the device, ensure the strings are terminated */
-		dev_table[i].description[SAHARA_TABLE_ENTRY_STR_LEN - 1] = 0;
-		dev_table[i].filename[SAHARA_TABLE_ENTRY_STR_LEN - 1] = 0;
+		sahara_get_table_entry(context, i, &entry);
 
-		if (check_add_overflow(dump_length,
-				       le64_to_cpu(dev_table[i].length),
-				       &dump_length)) {
+		if (check_add_overflow(dump_length, entry.length, &dump_length)) {
 			/* Discard the dump */
 			sahara_send_reset(context);
 			return;
@@ -602,12 +986,8 @@ static void sahara_parse_dump_table(struct sahara_context *context)
 
 		dev_dbg(&context->mhi_dev->dev,
 			"Memory dump table entry %lld type: %lld address: %#llx length: %#llx description: \"%s\" filename \"%s\"\n",
-			i,
-			le64_to_cpu(dev_table[i].type),
-			le64_to_cpu(dev_table[i].address),
-			le64_to_cpu(dev_table[i].length),
-			dev_table[i].description,
-			dev_table[i].filename);
+			i, entry.type, entry.address, entry.length,
+			entry.description, entry.filename);
 	}
 
 	if (check_add_overflow(dump_length, (u64)sizeof(*dump_meta), &dump_length)) {
@@ -642,16 +1022,8 @@ static void sahara_parse_dump_table(struct sahara_context *context)
 	dump_meta->table_size = context->dump_table_length;
 
 	image_out_table = context->mem_dump + sizeof(*dump_meta);
-	for (i = 0; i < table_nents; ++i) {
-		image_out_table[i].type = le64_to_cpu(dev_table[i].type);
-		image_out_table[i].address = le64_to_cpu(dev_table[i].address);
-		image_out_table[i].length = le64_to_cpu(dev_table[i].length);
-		strscpy(image_out_table[i].description, dev_table[i].description,
-			SAHARA_TABLE_ENTRY_STR_LEN);
-		strscpy(image_out_table[i].filename,
-			dev_table[i].filename,
-			SAHARA_TABLE_ENTRY_STR_LEN);
-	}
+	for (i = 0; i < table_nents; ++i)
+		sahara_get_table_entry(context, i, &image_out_table[i]);
 
 	context->mem_dump_freespace = &image_out_table[i];
 
@@ -667,15 +1039,9 @@ static void sahara_parse_dump_table(struct sahara_context *context)
 
 	context->dump_image_offset = dump_length;
 
-	context->tx[0]->cmd = cpu_to_le32(SAHARA_MEM_READ64_CMD);
-	context->tx[0]->length = cpu_to_le32(SAHARA_MEM_READ64_LENGTH);
-	context->tx[0]->memory_read64.memory_address = cpu_to_le64(context->dump_image->address);
-	context->tx[0]->memory_read64.memory_length = cpu_to_le64(dump_length);
-
 	context->rx_size_requested = dump_length;
 
-	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
-			    SAHARA_MEM_READ64_LENGTH, MHI_EOT);
+	ret = sahara_send_memory_read(context, context->dump_image->address, dump_length);
 	if (ret)
 		dev_err(&context->mhi_dev->dev, "Unable to send read for dump content %d\n", ret);
 }
@@ -713,17 +1079,13 @@ static void sahara_parse_dump_image(struct sahara_context *context)
 	if (dump_length == SAHARA_END_OF_IMAGE_LENGTH)
 		dump_length = SAHARA_END_OF_IMAGE_LENGTH / 2;
 
-	context->tx[0]->cmd = cpu_to_le32(SAHARA_MEM_READ64_CMD);
-	context->tx[0]->length = cpu_to_le32(SAHARA_MEM_READ64_LENGTH);
-	context->tx[0]->memory_read64.memory_address =
-		cpu_to_le64(context->dump_image->address + context->dump_image_offset);
-	context->tx[0]->memory_read64.memory_length = cpu_to_le64(dump_length);
+	ret = sahara_send_memory_read(context,
+				      context->dump_image->address + context->dump_image_offset,
+				      dump_length);
 
 	context->dump_image_offset += dump_length;
 	context->rx_size_requested = dump_length;
 
-	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
-			    SAHARA_MEM_READ64_LENGTH, MHI_EOT);
 	if (ret)
 		dev_err(&context->mhi_dev->dev,
 			"Unable to send read for dump content %d\n", ret);
@@ -791,11 +1153,12 @@ static void sahara_read_data_processing(struct work_struct *work)
 {
 	struct sahara_context *context = container_of(work, struct sahara_context, read_data_work);
 
-	read_data_helper(context, 0);
+	sahara_send_read_data(context);
 }
 
 static int sahara_mhi_probe(struct mhi_device *mhi_dev, const struct mhi_device_id *id)
 {
+	const struct mhi_sahara_fw_table *sahara_fw;
 	struct sahara_context *context;
 	int ret;
 	int i;
@@ -808,14 +1171,14 @@ static int sahara_mhi_probe(struct mhi_device *mhi_dev, const struct mhi_device_
 	if (!context->rx)
 		return -ENOMEM;
 
-	if (!strcmp(mhi_dev->mhi_cntrl->name, "AIC200")) {
-		context->image_table = aic200_image_table;
-		context->table_size = ARRAY_SIZE(aic200_image_table);
-	} else {
-		context->image_table = aic100_image_table;
-		context->table_size = ARRAY_SIZE(aic100_image_table);
-		context->non_streaming = true;
-	}
+	sahara_fw = mhi_dev->mhi_cntrl->sahara_fw;
+	if (!sahara_fw || !sahara_fw->image_table || !sahara_fw->table_size)
+		return -ENODEV;
+
+	context->image_table = sahara_fw->image_table;
+	context->table_size = sahara_fw->table_size;
+	context->non_streaming = sahara_fw->non_streaming;
+	context->fw_folder = sahara_fw->fw_folder;
 
 	/*
 	 * There are two firmware implementations for READ_DATA handling.
@@ -858,6 +1221,20 @@ static int sahara_mhi_probe(struct mhi_device *mhi_dev, const struct mhi_device_
 	INIT_WORK(&context->fw_work, sahara_processing);
 	INIT_WORK(&context->dump_work, sahara_dump_processing);
 	INIT_WORK(&context->read_data_work, sahara_read_data_processing);
+	INIT_WORK(&context->cmd_work, sahara_command_processing);
+
+	for (i = 0; i < SAHARA_NUM_CMD_BUF; i++) {
+		context->cmd_buff[i] = devm_kzalloc(&mhi_dev->dev,
+						    SAHARA_PACKET_MAX_SIZE, GFP_KERNEL);
+		if (!context->cmd_buff[i])
+			return -ENOMEM;
+	}
+
+	context->is_cmd_mode = false;
+	context->receiving_training_data = false;
+	context->training_size = 0;
+	context->training_rcvd = 0;
+	context->training_nbuf = 0;
 
 	context->active_image_id = SAHARA_IMAGE_ID_NONE;
 	dev_set_drvdata(&mhi_dev->dev, context);
@@ -872,6 +1249,8 @@ static int sahara_mhi_probe(struct mhi_device *mhi_dev, const struct mhi_device_
 		return ret;
 	}
 
+	sahara_sysfs_create(mhi_dev);
+
 	return 0;
 }
 
@@ -882,6 +1261,7 @@ static void sahara_mhi_remove(struct mhi_device *mhi_dev)
 	cancel_work_sync(&context->fw_work);
 	cancel_work_sync(&context->dump_work);
 	cancel_work_sync(&context->read_data_work);
+	cancel_work_sync(&context->cmd_work);
 	vfree(context->mem_dump);
 	sahara_release_image(context);
 	mhi_unprepare_from_transfer(mhi_dev);
@@ -891,28 +1271,88 @@ static void sahara_mhi_ul_xfer_cb(struct mhi_device *mhi_dev, struct mhi_result 
 {
 	struct sahara_context *context = dev_get_drvdata(&mhi_dev->dev);
 
-	if (!mhi_result->transaction_status && context->read_data_length && is_streaming(context))
+	if (!mhi_result->transaction_status && context->read_data_length &&
+	    (is_streaming(context) || mhi_result->buf_addr == context->read_data_group_end))
 		schedule_work(&context->read_data_work);
 }
 
 static void sahara_mhi_dl_xfer_cb(struct mhi_device *mhi_dev, struct mhi_result *mhi_result)
 {
 	struct sahara_context *context = dev_get_drvdata(&mhi_dev->dev);
+	struct sahara_cntrl_training_data *ct;
+	struct device *dev;
+	size_t copy;
+	int ret;
+	u32 i;
 
-	if (!mhi_result->transaction_status) {
-		context->rx_size = mhi_result->bytes_xferd;
-		if (context->is_mem_dump_mode)
-			schedule_work(&context->dump_work);
-		else
-			schedule_work(&context->fw_work);
+	if (mhi_result->transaction_status)
+		return;
+
+	/*
+	 * Raw training payload completions arrive for cmd_buff[] buffers.
+	 * Do not schedule cmd_work for those.
+	 */
+	if (context->is_cmd_mode && context->receiving_training_data &&
+	    mhi_result->buf_addr != context->rx) {
+		dev = &context->mhi_dev->mhi_cntrl->mhi_dev->dev;
+		ct = sahara_cntrl_training_get(dev);
+		if (!ct)
+			return;
+
+		for (i = 0; i < context->training_nbuf; i++) {
+			if (mhi_result->buf_addr == context->cmd_buff[i]) {
+				mutex_lock(&ct->lock);
+				copy = min_t(size_t, mhi_result->bytes_xferd,
+					     ct->size - ct->copied);
+				memcpy((u8 *)ct->data + ct->copied,
+				       mhi_result->buf_addr, copy);
+				ct->copied += copy;
+				mutex_unlock(&ct->lock);
+
+				context->training_rcvd += copy;
+
+				if (context->training_rcvd >= context->training_size) {
+					mutex_lock(&ct->lock);
+					ct->receiving = false;
+					mutex_unlock(&ct->lock);
+
+					context->receiving_training_data = false;
+					context->is_cmd_mode = false;
+
+					sahara_switch_mode_to_img_tx(context);
+					ret = mhi_queue_buf(context->mhi_dev,
+							    DMA_FROM_DEVICE,
+							    context->rx,
+							    SAHARA_PACKET_MAX_SIZE,
+							    MHI_EOT);
+					if (ret)
+						dev_err(&context->mhi_dev->dev,
+							"Unable to requeue rx buf %d\n", ret);
+				}
+				return;
+			}
+		}
+		return;
 	}
+
+	/* Normal Rx completion */
+	context->rx_size = mhi_result->bytes_xferd;
+	if (context->is_mem_dump_mode)
+		schedule_work(&context->dump_work);
+	else if (context->is_cmd_mode)
+		schedule_work(&context->cmd_work);
+	else
+		schedule_work(&context->fw_work);
 
 }
 
 static const struct mhi_device_id sahara_mhi_match_table[] = {
 	{ .chan = "QAIC_SAHARA", },
+	{ .chan = "SAHARA"},
+	{ .chan = "EFS"},
 	{},
 };
+MODULE_DEVICE_TABLE(mhi, sahara_mhi_match_table);
 
 static struct mhi_driver sahara_mhi_driver = {
 	.id_table = sahara_mhi_match_table,
@@ -924,13 +1364,7 @@ static struct mhi_driver sahara_mhi_driver = {
 		.name = "sahara",
 	},
 };
+module_mhi_driver(sahara_mhi_driver);
 
-int sahara_register(void)
-{
-	return mhi_driver_register(&sahara_mhi_driver);
-}
-
-void sahara_unregister(void)
-{
-	mhi_driver_unregister(&sahara_mhi_driver);
-}
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Qualcomm Sahara MHI protocol driver");
