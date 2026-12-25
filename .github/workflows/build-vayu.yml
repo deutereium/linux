@@ -1,0 +1,102 @@
+name: Build vayu Android kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - vayu-mainline
+    paths:
+      - '.github/workflows/build-vayu.yml'
+      - 'arch/arm64/**'
+      - 'drivers/**'
+      - 'sound/**'
+      - 'include/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vayu-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build vayu SM8150 kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ARCH: arm64
+      KBUILD_BUILD_USER: deu
+      KBUILD_BUILD_HOST: artix
+      PACKAGER: "deu <deu@artix>"
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev \
+            clang lld llvm make gcc
+
+      - name: Configure vayu Android kernel
+        run: |
+          set -e
+          make ARCH=arm64 LLVM=1 defconfig
+          scripts/kconfig/merge_config.sh -m -O . .config \
+            arch/arm64/configs/alioth-android-base.config \
+            arch/arm64/configs/alioth-android.config \
+            arch/arm64/configs/vayu-android.config
+          make ARCH=arm64 LLVM=1 olddefconfig
+
+          for sym in \
+            DRM_PANEL_HUAXING_NT36672 \
+            DRM_PANEL_TIANMA_NT36672 \
+            TOUCHSCREEN_NT36672_SPI \
+            SND_SOC_SM8150 \
+            CHARGER_QCOM_SMB5 \
+            BATTERY_QCOM_FG \
+            BACKLIGHT_QCOM_WLED \
+            SECURITY_SELINUX \
+            ANDROID_BINDERFS \
+            CPUSETS_V1; do
+            grep -q "^CONFIG_${sym}=y$" .config || {
+              echo "error: CONFIG_${sym}=y is not set" >&2
+              exit 1
+            }
+          done
+
+          echo "kernelrelease: $(make ARCH=arm64 LLVM=1 -s kernelrelease)"
+          echo "enabled(y)=$(grep -c '=y$' .config) modules(m)=$(grep -c '=m$' .config)"
+          grep -E '^CONFIG_(LOCALVERSION|DRM_PANEL_HUAXING_NT36672|DRM_PANEL_TIANMA_NT36672|TOUCHSCREEN_NT36672_SPI|SND_SOC_SM8150|CHARGER_QCOM_SMB5|BATTERY_QCOM_FG|BACKLIGHT_QCOM_WLED|SECURITY_SELINUX|ANDROID_BINDERFS|CPUSETS_V1|EFI_ZBOOT)=' .config || true
+
+      - name: Build kernel, modules and vayu device trees
+        run: |
+          set -e
+          make ARCH=arm64 LLVM=1 -j"$(nproc)" Image.gz modules dtbs
+          ls -l arch/arm64/boot/Image.gz
+          ls -l arch/arm64/boot/dts/qcom/sm8150-xiaomi-vayu-*.dtb
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p dist/dtb dist/modules
+          cp arch/arm64/boot/Image.gz dist/
+          cp arch/arm64/boot/dts/qcom/sm8150-xiaomi-vayu-*.dtb dist/dtb/
+          cp .config dist/config
+          find . -name '*.ko' -print0 | xargs -0 -r cp --parents -t dist/modules
+          sha256sum dist/Image.gz dist/dtb/*.dtb > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          ls -lh dist dist/dtb
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vayu-android-7.4-${{ github.run_number }}
+          path: dist/**
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
